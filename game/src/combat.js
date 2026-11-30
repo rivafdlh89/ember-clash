@@ -1,139 +1,243 @@
-// combat.js — hits, block/parry, hit-stop, sparks and damage numbers.
-// Pure simulation: no drawing here, only state changes the renderer reads.
-import { FIELD, STEP, makeRng } from './config.js';
-import { MOVES, moveDuration, moveIsActive } from './moves.js';
-import { bodyBox } from './fighters.js';
+// combat.js — strikes, guards, projectiles and on-screen hit effects.
+// A strike is resolved the moment a move's active window overlaps the
+// other fighter: clean hit, block, or parry. Everything here is pure
+// simulation (no drawing); the renderer reads combat.sparks / numbers /
+// shake to show what happened. Durations below are the measured rules:
+// hurt is a countdown (light 0.22s, heavy 0.34s, parry stun 0.55s),
+// a parry only lands inside the first 0.15s of a block.
+import { FIELD, STEP, PALETTE, makeRng } from './config.js';
+import { sfx } from './audio.js';
 
-export const PARRY_WINDOW = 0.14; // seconds after block starts: a parry
-export const BLOCK_CHIP = 0; // a clean block takes no damage, only pushback
-export const GRAVITY = 2400;
+export const PUSH_DIST = 55; // fighters are never closer than this, centre to centre
+export const WALL_LEFT = 30; // arena edge the fighters' bodies cannot cross
+export const WALL_RIGHT = 1250;
+export const GRAVITY = 2400; // px/s^2, pulls every fighter down
+export const HURT_LIGHT = 0.22; // seconds of stun after a light hit
+export const HURT_HEAVY = 0.34; // seconds of stun after a heavy hit
+export const PARRY_STUN = 0.55; // seconds the parried attacker is stunned
+export const PARRY_WINDOW = 0.15; // a block this fresh turns a hit into a parry
+export const BLOCK_PUSH = 130; // speed a blocked fighter is shoved (then braced)
+export const PARRY_PUSH = 120; // speed a parried attacker is shoved back
+export const BLOCK_HITSTOP = 0.05; // freeze after a blocked hit
+export const PARRY_HITSTOP = 0.12; // freeze after a parry
+export const FLASH_TIME = 0.16; // white hit-flash length
+export const ORB_MARGIN = 64; // how far past the screen an orb flies before it dies
 
 export function createCombat(seed) {
   return {
-    hitstop: 0, // seconds the whole sim freezes on a landed hit
-    sparks: [], // {x, y, t, life, kind: 'hit'|'block'|'parry', dmg}
-    numbers: [], // floating damage numbers {x, y, t, life, text, color}
-    projectiles: [], // {x, y, vx, owner, move, r, spent, life, dead}
-    rng: makeRng(seed || 1),
-    shake: 0,
+    projectiles: [], // live orbs: {x, y, vx, owner, move, r, spent, life, dead}
+    sparks: [], // impact stars: {x, y, t, life, kind, dmg}
+    numbers: [], // floating text: {x, y, t, life, text, color}
+    hitstop: 0, // freeze timer; while > 0 the fighters do not step
+    shake: 0, // screen shake left; decays 0.5 per step
+    rng: makeRng(seed === undefined ? 1 : seed),
   };
 }
 
-// Signed gap between the attacker's chest front and the defender's body,
-// measured along the attacker's facing direction.
-function facingGap(a, b) {
-  const front = a.x + a.facing * (a.def.width / 2);
-  const edge = b.x - a.facing * (b.def.width / 2);
-  return (edge - front) * a.facing;
+// Keep a body inside the arena walls. The clamp is on the feet centre,
+// so the visible edge stops at WALL_LEFT / WALL_RIGHT. Velocity is left
+// alone: a fighter held against a wall keeps pushing into it.
+export function clampToWalls(f) {
+  const half = f.def.width / 2;
+  if (f.x < WALL_LEFT + half) f.x = WALL_LEFT + half;
+  if (f.x > WALL_RIGHT - half) f.x = WALL_RIGHT - half;
 }
 
-function applyHit(combat, atk, def, move) {
-  const isBlock = def.blocking && def.state !== 'ko' && def.facing === -atk.facing;
-  const isParry = isBlock && def.blockT <= PARRY_WINDOW;
-  const cx = def.x - atk.facing * (def.def.width / 2);
-  const cy = def.y - def.def.height * 0.62;
-  if (isParry) {
-    // Parry: no damage, the attacker is stunned, big parry spark.
-    atk.state = 'hurt'; atk.stateT = 0; atk.hurtT = 0.55; atk.move = null;
-    atk.vx = -atk.facing * 120;
-    combat.sparks.push({ x: cx, y: cy, t: 0, life: 0.35, kind: 'parry', dmg: 0 });
-    combat.numbers.push({ x: cx, y: cy - 46, t: 0, life: 0.7, text: 'PARRY!', color: '#f0abfc' });
-    combat.hitstop = Math.max(combat.hitstop, 0.12);
-    combat.shake = 5;
-    return 'parry';
-  }
-  if (isBlock) {
-    def.vx = atk.facing * 130;
-    combat.sparks.push({ x: cx, y: cy, t: 0, life: 0.22, kind: 'block', dmg: 0 });
-    combat.numbers.push({ x: cx, y: cy - 40, t: 0, life: 0.55, text: 'BLOCK', color: '#7dd3fc' });
-    combat.hitstop = Math.max(combat.hitstop, 0.05);
-    return 'block';
-  }
-  def.hp = Math.max(0, def.hp - move.dmg);
-  def.state = 'hurt'; def.stateT = 0; def.hurtT = move.dmg >= 13 ? 0.34 : 0.22;
-  def.move = null; def.flashT = 0.16;
-  def.vx = atk.facing * move.knockback;
-  combat.sparks.push({ x: cx, y: cy, t: 0, life: 0.3, kind: 'hit', dmg: move.dmg });
-  combat.numbers.push({ x: cx, y: cy - 44, t: 0, life: 0.7, text: '-' + move.dmg, color: '#ffe45c' });
-  combat.hitstop = Math.max(combat.hitstop, move.hitstop);
-  combat.shake = move.dmg >= 13 ? 7 : 4;
-  if (def.hp <= 0) { def.state = 'ko'; def.koT = 0; def.vx = 0; }
+// Push two overlapping bodies apart until their centres are PUSH_DIST
+// apart, splitting the overlap evenly. This runs after the wall clamp,
+// so a fighter shoved into a wall can end up a little past it until the
+// next step's clamp pulls them back in.
+export function separateBodies(a, b) {
+  const dist = b.x - a.x;
+  const overlap = PUSH_DIST - Math.abs(dist);
+  if (overlap <= 0) return;
+  const dir = dist >= 0 ? 1 : -1;
+  const half = overlap / 2;
+  a.x -= dir * half;
+  b.x += dir * half;
+}
+
+// --- hit effects -------------------------------------------------------
+
+function chestPoint(target) {
+  return {
+    x: target.x + target.facing * (target.def.width / 2),
+    y: target.y - target.def.height * 0.62,
+  };
+}
+
+function addSpark(combat, x, y, kind, dmg, life) {
+  combat.sparks.push({ x, y, t: STEP, life, kind, dmg });
+}
+
+function addNumber(combat, x, y, text, color, life) {
+  combat.numbers.push({ x, y: y - 34 * STEP, t: STEP, life, text, color });
+}
+
+// A clean hit: damage, stun, knockback, flash, freeze and shake.
+function landHit(w, striker, victim, move) {
+  const combat = w.combat;
+  victim.hp = Math.max(0, victim.hp - move.dmg);
+  victim.state = 'hurt';
+  victim.stateT = 0;
+  victim.hurtT = move.key === 'heavy' ? HURT_HEAVY : HURT_LIGHT;
+  victim.flashT = FLASH_TIME;
+  victim.move = null;
+  victim.blocking = false;
+  const away = victim.x >= striker.x ? 1 : -1;
+  victim.vx = away * move.knockback;
+  if (victim.hp <= 0) victim.vx = 0; // a killing blow plants the loser
+  combat.hitstop = move.hitstop;
+  combat.shake = move.key === 'heavy' ? 6.5 : 3.5;
+  const p = chestPoint(victim);
+  addSpark(combat, p.x, p.y, 'hit', move.dmg, 0.3);
+  addNumber(combat, p.x, p.y - 44, '-' + move.dmg, PALETTE.spark, 0.7);
+  sfx.hit(w.audio, move.key === 'heavy');
   return 'hit';
 }
 
-// Melee hit check during a move's active frames (once per swing).
-// Projectile moves never melee-hit: their damage comes from the orb only.
-export function checkMeleeHit(combat, atk, def) {
-  if (!atk.move || atk.moveHitDone) return null;
-  if (atk.move.kind === 'projectile') return null;
-  if (!moveIsActive(atk.move, atk.moveT)) return null;
-  if (def.state === 'ko') return null;
-  const gap = facingGap(atk, def);
-  if (gap > atk.move.reach || gap < -30) return null;
-  atk.moveHitDone = true;
-  return applyHit(combat, atk, def, atk.move);
+// A held guard absorbs the blow: no damage, a fixed shove, a short freeze.
+function landBlock(w, striker, victim, move) {
+  const combat = w.combat;
+  const away = victim.x >= striker.x ? 1 : -1;
+  victim.vx = away * BLOCK_PUSH;
+  victim.flashT = 0;
+  combat.hitstop = BLOCK_HITSTOP;
+  combat.shake = 0;
+  const p = chestPoint(victim);
+  addSpark(combat, p.x, p.y, 'block', 0, 0.22);
+  addNumber(combat, p.x, p.y - 40, 'BLOCK', PALETTE.block, 0.55);
+  sfx.block(w.audio);
+  return 'block';
 }
 
-export function spawnProjectile(combat, owner, move) {
-  const y = owner.y - owner.def.height * 0.62;
-  combat.projectiles.push({
-    x: owner.x + owner.facing * (owner.def.width / 2 + move.projSize),
-    y, vx: owner.facing * move.projSpeed, owner, move, r: move.projSize / 2,
-    spent: false, life: 0, dead: false,
-  });
+// A fresh guard turns the blow back on the striker: the attacker is
+// cancelled mid-move and stunned, the defender keeps their guard.
+function landParry(w, striker, victim, move) {
+  const combat = w.combat;
+  striker.state = 'hurt';
+  striker.stateT = 0;
+  striker.hurtT = PARRY_STUN;
+  striker.move = null;
+  striker.blocking = false;
+  const away = striker.x >= victim.x ? 1 : -1;
+  striker.vx = away * PARRY_PUSH;
+  striker.flashT = 0;
+  victim.vx = 0;
+  victim.flashT = 0;
+  combat.hitstop = PARRY_HITSTOP;
+  combat.shake = 4.5;
+  const p = chestPoint(victim);
+  addSpark(combat, p.x, p.y, 'parry', 0, 0.35);
+  addNumber(combat, p.x, p.y - 46, 'PARRY!', PALETTE.parry, 0.7);
+  sfx.parry(w.audio);
+  return 'parry';
 }
 
-export function stepProjectiles(combat, a, b, dt) {
-  for (const p of combat.projectiles) {
-    if (p.spent) {
-      // A spent orb hangs at the impact point, fading with its spark.
-      p.life -= dt;
-      if (p.life <= 0) p.dead = true;
+// Resolve one strike against one fighter. Returns 'hit' | 'block' |
+// 'parry' (never null: the caller already checked contact). The strike
+// is a move def; for an orb the move is the orb owner's special.
+export function strikeTarget(w, striker, victim, move) {
+  if (victim.blocking && victim.state === 'block') {
+    if (victim.blockT < PARRY_WINDOW) return landParry(w, striker, victim, move);
+    return landBlock(w, striker, victim, move);
+  }
+  return landHit(w, striker, victim, move);
+}
+
+// --- melee -------------------------------------------------------------
+
+// Edge gap between two bodies, in px. A strike lands when the gap is
+// inside the move's reach; height is ignored, so a ground strike can
+// catch a jumping fighter and an air strike can catch a grounded one.
+export function edgeGap(a, b) {
+  return Math.abs(b.x - a.x) - (a.def.width + b.def.width) / 2;
+}
+
+export function moveIsLive(move, t) {
+  return t >= move.startup && t < move.startup + move.active;
+}
+
+export function checkMeleeHit(w, attacker, target) {
+  const move = attacker.move;
+  if (!move || attacker.state !== 'attack' || attacker.moveHitDone) return null;
+  if (move.kind === 'projectile') return null; // specials hurt through the orb
+  if (!moveIsLive(move, attacker.moveT)) return null;
+  if (edgeGap(attacker, target) > move.reach) return null;
+  attacker.moveHitDone = true;
+  return strikeTarget(w, attacker, target, move);
+}
+
+// --- projectiles -------------------------------------------------------
+
+export function spawnProjectile(w, fighter) {
+  const move = fighter.move;
+  if (!move || move.kind !== 'projectile') return null;
+  const size = move.projSize;
+  const orb = {
+    x: fighter.x + fighter.facing * (fighter.def.width / 2 + size),
+    y: fighter.y - fighter.def.height * 0.62,
+    vx: fighter.facing * move.projSpeed,
+    owner: fighter,
+    move,
+    r: size / 2,
+    spent: false,
+    life: 0,
+    dead: false,
+  };
+  w.combat.projectiles.push(orb);
+  fighter.projSpawned = true;
+  return orb;
+}
+
+function orbHits(orb, target) {
+  return orb.x + orb.r >= target.x - target.def.width / 2
+    && orb.x - orb.r <= target.x + target.def.width / 2;
+}
+
+export function stepProjectiles(w, dt) {
+  const combat = w.combat;
+  const fighters = [w.a, w.b];
+  for (const orb of combat.projectiles) {
+    if (orb.dead) continue;
+    if (orb.spent) {
+      orb.life -= dt;
+      if (orb.life <= 0) orb.dead = true;
       continue;
     }
-    p.x += p.vx * dt;
-    const target = p.owner === a ? b : a;
-    const box = bodyBox(target);
-    if (target.state !== 'ko' && p.x + p.r > box.x && p.x - p.r < box.x + box.w
-      && p.y + p.r > box.y && p.y - p.r < box.y + box.h) {
-      p.spent = true; p.life = 0.25;
-      applyHit(combat, p.owner, target, p.move);
+    orb.x += orb.vx * dt;
+    const target = orb.owner === w.a ? w.b : w.a;
+    if (target.state !== 'ko' && target.state !== 'win' && orbHits(orb, target)) {
+      strikeTarget(w, orb.owner, target, orb.move);
+      orb.spent = true;
+      orb.life = 0.25;
+      continue;
     }
-    if (p.x < -60 || p.x > FIELD.width + 60) p.dead = true;
+    if (orb.x < -ORB_MARGIN || orb.x > FIELD.width + ORB_MARGIN) orb.dead = true;
   }
-  combat.projectiles = combat.projectiles.filter((p) => !p.dead);
-}
-
-// Start a move; returns false when the fighter cannot act right now.
-export function startMove(f, key) {
-  if (f.state === 'ko' || f.state === 'hurt' || f.state === 'attack') return false;
-  if (!f.onGround && key === 'sweep') return false;
-  const move = MOVES[f.def.id][key];
-  f.move = move; f.moveT = 0; f.moveHitDone = false;
-  f.state = 'attack'; f.stateT = 0; f.vx = 0;
-  if (move.kind === 'projectile') f.projSpawned = false;
-  return true;
-}
-
-export function stepMove(f, dt, combat) {
-  if (f.state !== 'attack' || !f.move) return;
-  f.moveT += dt;
-  if (f.move.kind === 'projectile' && !f.projSpawned && f.moveT >= f.move.startup) {
-    f.projSpawned = true;
-    spawnProjectile(combat, f, f.move);
-  }
-  if (f.moveT >= moveDuration(f.move)) {
-    f.move = null; f.state = 'idle'; f.stateT = 0;
+  combat.projectiles = combat.projectiles.filter((o) => !o.dead);
+  // New orbs appear after the old ones moved, so a fresh orb does not
+  // travel or land on the step it spawns.
+  for (const f of fighters) {
+    if (f.state === 'attack' && f.move && f.move.kind === 'projectile'
+      && !f.projSpawned && f.moveT >= f.move.startup) {
+      const orb = spawnProjectile(w, f);
+      if (orb) sfx.whoosh(w.audio);
+    }
   }
 }
 
-// Cosmetic timers: sparks, damage numbers, shake decay.
+// --- frame effects -----------------------------------------------------
+
+// Age sparks and floating numbers, decay the shake. Runs every step,
+// frozen ones included, so effects keep fading through hitstop.
 export function stepFx(combat, dt) {
+  combat.shake = Math.max(0, combat.shake - 0.5);
   for (const s of combat.sparks) s.t += dt;
   combat.sparks = combat.sparks.filter((s) => s.t < s.life);
-  for (const n of combat.numbers) { n.t += dt; n.y -= 34 * dt; }
+  for (const n of combat.numbers) {
+    n.t += dt;
+    n.y -= 34 * dt;
+  }
   combat.numbers = combat.numbers.filter((n) => n.t < n.life);
-  combat.shake = Math.max(0, combat.shake - 30 * dt);
-  if (combat.hitstop > 0) combat.hitstop = Math.max(0, combat.hitstop - dt);
 }
-export { STEP };

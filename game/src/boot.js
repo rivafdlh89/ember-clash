@@ -1,164 +1,279 @@
-// boot.js — world creation, the fixed-step loop, and the ?shot= staging hook.
-// This is the thin wiring between modules: it owns no rules itself.
+// boot.js — the game world, the per-step fighter update, and the
+// browser entry point. The simulation is a fixed 1/60s step: the world
+// advances one frame at a time, and the renderer draws whatever state
+// the world is in. Input is only read while a round is actually being
+// fought; during intro / round-end / match-end the fighters stand still.
 import { FIELD, STEP } from './config.js';
 import { FIGHTER_DEFS, createFighter } from './fighters.js';
-import { createCombat, checkMeleeHit, stepMove, stepProjectiles, stepFx, startMove, GRAVITY } from './combat.js';
-import { createMatch, startMatch, stepRounds, stepPhase, PHASE } from './rounds.js';
-import { createInput, attachKeyboard, handleInput, consumeBuffer, endFrameInput, P1_KEYS, P2_KEYS, PENDING_FRAMES } from './input.js';
-import { render } from './render.js';
+import { MOVES, moveDuration } from './moves.js';
+import { PHASE, createMatch, startMatch, stepRounds, stepPhase } from './rounds.js';
+import {
+  createInput, attachKeyboard, handleInput, consumeBuffer, endFrameInput,
+  P1_KEYS, P2_KEYS, PENDING_FRAMES,
+} from './input.js';
 import { createAudio, ensureAudio, sfx } from './audio.js';
+import {
+  GRAVITY, createCombat, clampToWalls, separateBodies,
+  checkMeleeHit, stepProjectiles, stepFx,
+} from './combat.js';
+import { render } from './render.js';
 import { stageShot } from './shots.js';
 
+// An intent with nothing pressed, used when the phase ignores input.
+const EMPTY_INTENT = { move: 0, jump: false, block: false, buffered: null, bufferT: 0 };
+
 export function createWorld(seed) {
-  const a = createFighter(FIGHTER_DEFS[0], FIELD.width * 0.32, 1);
-  const b = createFighter(FIGHTER_DEFS[1], FIELD.width * 0.68, -1);
-  return { a, b, match: createMatch(), combat: createCombat(seed || 1), time: 0 };
+  return {
+    a: createFighter(FIGHTER_DEFS[0], FIELD.width * 0.32, 1),
+    b: createFighter(FIGHTER_DEFS[1], FIELD.width * 0.68, -1),
+    match: createMatch(),
+    combat: createCombat(seed === undefined ? 1 : seed),
+    time: 0,
+    audio: undefined, // set by boot(); the sim driver sets it too
+    input: undefined, // set by boot()
+  };
 }
 
-function stepFighter(world, f, other, slot, dt) {
-  if (f.state === 'ko' || f.state === 'win') return;
-  // Facing: always face the opponent while idle/walking.
-  if (f.state === 'idle' || f.state === 'walk') f.facing = other.x >= f.x ? 1 : -1;
-  // Block: hold to guard; cannot walk while guarding.
-  const wasBlocking = f.blocking;
-  f.blocking = !!slot.block && f.onGround && f.state !== 'attack' && f.state !== 'hurt';
-  if (f.blocking) {
-    f.blockT = wasBlocking ? f.blockT + dt : 0;
-    f.vx = 0;
-    if (f.state !== 'block') { f.state = 'block'; f.stateT = 0; }
-  } else if (f.state === 'block') {
-    f.state = 'idle'; f.stateT = 0;
-  }
-  if (f.state === 'hurt') {
-    f.hurtT -= dt;
-    // Knockback friction: a hurt fighter slides, then stops.
-    f.vx *= Math.max(0, 1 - 6 * dt);
-    if (f.hurtT <= 0) { f.state = 'idle'; f.stateT = 0; f.vx = 0; }
-  }
-  if (f.blocking) f.vx *= Math.max(0, 1 - 8 * dt); // block pushback decays
+function startMove(w, f, action) {
+  const move = MOVES[f.def.id][action];
+  if (!move) return false;
+  f.state = 'attack';
+  f.stateT = 0;
+  f.move = move;
+  f.moveT = 0;
+  f.moveHitDone = false;
+  f.projSpawned = false;
+  f.vx = 0;
+  f.blocking = false;
+  return true;
+}
+
+// One fighter, one fixed step. Input is a per-player intent
+// {move, jump, block, buffered, bufferT}. The order inside a step is:
+// read the input and change state, then advance the new state's timers
+// and motion, then gravity, the wall clamp, and the facing.
+function stepFighter(w, f, intent, dt) {
+  const opp = f === w.a ? w.b : w.a;
+  const prevState = f.state;
+  const wasFree = prevState === 'idle' || prevState === 'walk' || prevState === 'jump';
+
   if (f.flashT > 0) f.flashT -= dt;
-  // Buffered move (E7): pull this frame's press out of the slot, then
-  // hold it ON THE FIGHTER until the fighter can act — never eat it
-  // while busy. A press made mid-attack / mid-hurt / while blocking
-  // fires on recovery (or expires after PENDING_FRAMES), so inputs come
-  // out when you mean them. If startMove still refuses (e.g. sweep
-  // pressed mid-air), the move is handed back and retried briefly.
-  const pressed = consumeBuffer(slot);
-  if (pressed) { f.pendingMove = pressed; f.pendingT = PENDING_FRAMES; }
-  if (f.pendingMove) {
-    if (f.state !== 'attack' && f.state !== 'hurt' && !f.blocking) {
-      const action = f.pendingMove;
-      f.pendingMove = null; f.pendingT = 0;
-      if (startMove(f, action)) {
-        if (action === 'special') sfx.whoosh(world.audio);
-      } else {
-        f.pendingMove = action; f.pendingT = 6; // retry briefly (e.g. on landing)
-      }
+
+  // A move pressed while the fighter cannot act is held on the fighter
+  // (up to PENDING_FRAMES) instead of being eaten. A second press
+  // replaces the held one. Hurt / KO / win cannot queue anything.
+  if ((prevState === 'attack' || prevState === 'block') && intent.buffered) {
+    f.pendingMove = intent.buffered;
+    f.pendingT = PENDING_FRAMES;
+    consumeBuffer(intent);
+  }
+
+  // Letting go of guard drops it at once; a hit landing on the release
+  // step itself is still blocked, one step later it is not.
+  if (f.state === 'block' && !intent.block) {
+    f.state = 'idle';
+    f.blocking = false;
+    f.blockT = 0;
+  }
+
+  if (f.state === 'idle' || f.state === 'walk' || f.state === 'jump') {
+    if (wasFree && f.pendingMove && f.pendingT > 0) {
+      // A held move fires the moment the fighter is free again. It does
+      // not fire on the step the fighter was freed, but on the next one.
+      startMove(w, f, f.pendingMove);
+      f.pendingMove = null;
+      f.pendingT = 0;
+    } else if (wasFree && intent.buffered) {
+      startMove(w, f, intent.buffered);
+      consumeBuffer(intent);
+    } else if (intent.jump && f.onGround && f.state !== 'jump') {
+      f.vy = -f.def.jumpSpeed;
+      f.onGround = false;
+      f.state = 'jump';
+      f.blocking = false;
+      sfx.jump(w.audio);
+    } else if (intent.block && f.onGround && f.state !== 'jump') {
+      f.state = 'block';
+      f.blockT = 0;
+      f.blocking = true;
+      f.vx = 0;
+    } else if (f.state === 'jump') {
+      f.vx = intent.move * f.def.walkSpeed; // full air control
+    } else if (intent.move !== 0) {
+      f.vx = intent.move * f.def.walkSpeed;
+      f.state = 'walk';
     } else {
-      f.pendingT -= 1;
-      if (f.pendingT <= 0) f.pendingMove = null;
+      f.vx = 0;
+      f.state = 'idle';
     }
   }
-  // Movement.
-  if (f.state === 'idle' || f.state === 'walk') {
-    f.vx = slot.move * f.def.walkSpeed;
-    f.state = slot.move !== 0 ? 'walk' : 'idle';
-    if (slot.jump && f.onGround) {
-      f.vy = -f.def.jumpSpeed; f.onGround = false; f.state = 'jump';
-      sfx.jump(world.audio);
-    }
-  }
-  if (!f.onGround) {
-    f.vy += GRAVITY * dt;
-    f.y += f.vy * dt;
-    if (f.y >= FIELD.groundY) { f.y = FIELD.groundY; f.vy = 0; f.onGround = true; if (f.state === 'jump') f.state = 'idle'; }
-  }
-  f.x += f.vx * dt;
-  const half = f.def.width / 2;
-  f.x = Math.max(30 + half, Math.min(FIELD.width - 30 - half, f.x));
+
+  // Advance the state the fighter is in now.
   f.stateT += dt;
-  stepMove(f, dt, world.combat);
-}
-
-// One fixed simulation step. Pure except for sound effects.
-export function stepWorld(world, dt, p1, p2) {
-  const { a, b, match, combat } = world;
-  world.time += dt;
-  stepPhase(match, a, b, dt, combat);
-  if (combat.hitstop > 0) { stepFx(combat, dt); return; }
-  if (match.phase === PHASE.FIGHT) {
-    stepFighter(world, a, b, p1, dt);
-    stepFighter(world, b, a, p2, dt);
-    // Keep bodies from overlapping: push apart.
-    const minGap = (a.def.width + b.def.width) / 2 - 6;
-    const gap = b.x - a.x;
-    if (Math.abs(gap) < minGap && a.state !== 'ko' && b.state !== 'ko') {
-      const push = (minGap - Math.abs(gap)) / 2;
-      const s = gap >= 0 ? 1 : -1;
-      a.x -= push * s; b.x += push * s;
+  if (f.state === 'attack') {
+    f.moveT += dt;
+    if (f.move && f.moveT > moveDuration(f.move)) {
+      f.state = 'idle';
+      f.move = null; // moveT stays frozen at its final value
     }
-    const r1 = checkMeleeHit(combat, a, b);
-    const r2 = checkMeleeHit(combat, b, a);
-    const heavyHit = (r1 === 'hit' && a.move && a.move.dmg >= 13) || (r2 === 'hit' && b.move && b.move.dmg >= 13);
-    if (r1 === 'hit' || r2 === 'hit') sfx.hit(world.audio, heavyHit);
-    if (r1 === 'block' || r2 === 'block') sfx.block(world.audio);
-    if (r1 === 'parry' || r2 === 'parry') sfx.parry(world.audio);
-    stepProjectiles(combat, a, b, dt);
-    const ended = stepRounds(match, a, b, dt);
-    if (ended === 'ko') sfx.ko(world.audio);
-    if (ended === 'time') sfx.bell(world.audio);
+  } else if (f.state === 'block') {
+    // The block timer starts on the step after the guard goes up, so a
+    // guard that has been up 8 steps still parries and 9 steps blocks.
+    if (prevState === 'block') f.blockT += dt;
+    f.vx = 0;
+  } else if (f.state === 'walk' || f.state === 'jump') {
+    f.x += f.vx * dt;
+  } else if (f.state === 'hurt') {
+    f.hurtT -= dt;
+    f.vx *= 0.9;
+    f.x += f.vx * dt;
+    if (f.hurtT < 0) {
+      f.state = 'idle';
+      f.vx = 0;
+    }
+  } else if (f.state === 'ko') {
+    f.koT += dt;
   }
-  stepFx(combat, dt);
+
+  // Gravity pulls every state down; the floor catches the fall. Landing
+  // out of a jump returns to idle or walk, landing out of anything else
+  // leaves the state alone.
+  f.vy += GRAVITY * dt;
+  f.y += f.vy * dt;
+  if (f.y >= FIELD.groundY) {
+    f.y = FIELD.groundY;
+    f.vy = 0;
+    f.onGround = true;
+    if (f.state === 'jump') f.state = intent.move !== 0 ? 'walk' : 'idle';
+  }
+
+  clampToWalls(f);
+
+  // Face the opponent while free; an attack, a stun or a fall locks it.
+  if (f.state === 'idle' || f.state === 'walk' || f.state === 'jump' || f.state === 'block') {
+    f.facing = opp.x >= f.x ? 1 : -1;
+  }
+
+  // A held move ticks down and expires.
+  if (f.pendingMove) {
+    f.pendingT -= 1;
+    if (f.pendingT <= 0) {
+      f.pendingMove = null;
+      f.pendingT = 0;
+    }
+  }
 }
 
+// One fixed simulation step for the whole world.
+export function stepWorld(w, dt, p1, p2) {
+  w.time += dt;
+  const combat = w.combat;
+
+  // Hitstop freezes the fighters (but not the effects or the clock):
+  // sparks keep fading, the round clock keeps running.
+  if (combat.hitstop > 0) {
+    combat.hitstop = Math.max(0, combat.hitstop - dt);
+    stepFx(combat, dt);
+    stepPhase(w.match, w.a, w.b, dt, combat);
+    return;
+  }
+
+  stepFx(combat, dt);
+  // Phase first: the intro becomes a fight on this step, so the input
+  // below is read as a fight step (the fighters move on the very step
+  // the banner flips to FIGHT!). A K.O. in this step still leaves
+  // phaseT at 0, because stepRounds ends the round after the fighters.
+  stepPhase(w.match, w.a, w.b, dt, combat);
+  const inFight = w.match.phase === PHASE.FIGHT;
+  const i1 = inFight ? (p1 || EMPTY_INTENT) : EMPTY_INTENT;
+  const i2 = inFight ? (p2 || EMPTY_INTENT) : EMPTY_INTENT;
+  stepFighter(w, w.a, i1, dt);
+  stepFighter(w, w.b, i2, dt);
+  separateBodies(w.a, w.b);
+  checkMeleeHit(w, w.a, w.b);
+  checkMeleeHit(w, w.b, w.a);
+  stepProjectiles(w, dt);
+  stepRounds(w.match, w.a, w.b, dt);
+  combat.hitstop = Math.max(0, combat.hitstop - dt);
+}
+
+// Browser entry point: wire the canvas, the keyboard and the loop.
+// ?shot=<name>&seed=<n> stages one deterministic screenshot scene and
+// stops there instead of running the live game.
 export function boot(canvas) {
-  const ctx = canvas.getContext('2d');
-  const params = new URLSearchParams(location.search);
+  const params = new URLSearchParams(window.location.search);
+  const seed = Number(params.get('seed') || 1) || 1;
   const shot = params.get('shot');
-  const seed = Number(params.get('seed') || 1);
   const world = createWorld(seed);
   world.audio = createAudio();
-  const input = createInput();
-  attachKeyboard(input, window);
-  window.addEventListener('pointerdown', () => ensureAudio(world.audio), { once: true });
-  window.addEventListener('keydown', () => ensureAudio(world.audio), { once: true });
+  world.input = createInput();
+  const ctx = canvas.getContext('2d');
+  window.__game = world;
+  window.__input = world.input;
+  const detachKeys = attachKeyboard(world.input, window);
 
   if (shot) {
-    // Deterministic staged scene: render once, then signal readiness.
     stageShot(shot, world);
-    render(ctx, world, world.time);
+    render(ctx, world);
     window.__shotReady = true;
-    window.__game = world;
-    return world;
+    return { world, stop: detachKeys };
   }
 
-  // Live mode starts on the title screen; Enter starts the match.
-  let last = performance.now();
+  let raf = 0;
+  let last = 0;
   let acc = 0;
-  function frame(now) {
-    const dt = Math.min(0.1, (now - last) / 1000);
-    last = now;
-    acc += dt;
+  let shown = false;
+
+  function tick() {
+    const input = world.input;
     handleInput(input, P1_KEYS, input.p1);
     handleInput(input, P2_KEYS, input.p2);
-    if (input.startPressed && world.match.phase === PHASE.TITLE) {
+    if (world.match.phase === PHASE.TITLE && input.startPressed) {
+      ensureAudio(world.audio);
       startMatch(world.match, world.a, world.b, world.combat);
-      sfx.bell(world.audio);
-    }
-    if (input.rematchPressed && world.match.phase === PHASE.MATCH_END) {
+    } else if (world.match.phase === PHASE.MATCH_END && input.rematchPressed) {
       startMatch(world.match, world.a, world.b, world.combat);
     }
-    while (acc >= STEP) {
-      stepWorld(world, STEP, input.p1, input.p2);
-      acc -= STEP;
+    const before = world.match.phase;
+    const beforeBanner = world.match.banner;
+    stepWorld(world, STEP, input.p1, input.p2);
+    const after = world.match.phase;
+    if (before !== after) {
+      if (after === PHASE.FIGHT && before === PHASE.INTRO) sfx.bell(world.audio);
+      else if (after === PHASE.ROUND_END && world.match.banner === 'K.O.!') sfx.ko(world.audio);
+      else if (after === PHASE.MATCH_END) sfx.win(world.audio);
     }
+    void beforeBanner;
     endFrameInput(input);
-    render(ctx, world, world.time);
-    requestAnimationFrame(frame);
   }
-  requestAnimationFrame(frame);
-  window.__game = world;
-  window.__input = input; // debug hook for headless playtests
-  window.__shotReady = true;
-  return world;
+
+  function frame(now) {
+    raf = requestAnimationFrame(frame);
+    if (!last) last = now;
+    let dt = (now - last) / 1000;
+    last = now;
+    if (dt > 0.25) dt = 0.25;
+    acc += dt;
+    let n = 0;
+    while (acc >= STEP && n < 5) {
+      tick();
+      acc -= STEP;
+      n += 1;
+    }
+    if (n === 5) acc = 0;
+    render(ctx, world);
+    if (!shown) {
+      shown = true;
+      window.__shotReady = true;
+    }
+  }
+
+  raf = requestAnimationFrame(frame);
+  return {
+    world,
+    stop() {
+      cancelAnimationFrame(raf);
+      detachKeys();
+    },
+  };
 }
