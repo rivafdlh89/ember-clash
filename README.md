@@ -19,16 +19,16 @@ Press Enter on the title screen to start; R rematches after the match ends. The 
 
 Four 1280×720 screenshots in `screenshots/`:
 
-1. `1-cover.jpg` (54,455 bytes) — both fighters trading blows, health bars, names, timer.
-2. `2-range.jpg` (53,424 bytes) — Kira's Cyan Wave mid-flight with the reach arc visible.
-3. `3-ko.jpg` (64,887 bytes) — round end: "K.O.!", winner banner, score 1–0.
-4. `4-block.jpg` (53,970 bytes) — Kira blocking Bruno's sweep, "BLOCK" spark and shield.
+1. `1-cover.jpg` (50,273 bytes) — both fighters trading blows, health bars, names, timer.
+2. `2-range.jpg` (51,659 bytes) — Kira's Cyan Wave mid-flight with the reach arc visible.
+3. `3-ko.jpg` (62,308 bytes) — round end: "K.O.!", winner banner, score 1–0.
+4. `4-block.jpg` (52,056 bytes) — Kira blocking Bruno's sweep, "BLOCK" spark and shield.
 
 ## Files
 
-- `game/` — 12 files, 52,466 bytes total: `index.html` plus `src/` (`config`, `fighters`, `moves`, `combat`, `rounds`, `input`, `stage`, `audio`, `render`, `shots`, `boot` — one job per file, no monolith).
-- `screenshots/` — 4 JPEGs, 1280×720, 54,455 / 53,424 / 64,887 / 53,970 bytes.
-- `main.ts` — 11,260 bytes, the Node 22 entry program: copies `game/` and `screenshots/` and writes `dossier.json` (357,625 bytes, deterministic — two runs produce byte-identical output).
+- `game/` — 12 files, 62,833 bytes total: `index.html` plus `src/` (`config`, `fighters`, `moves`, `combat`, `rounds`, `input`, `stage`, `audio`, `render`, `shots`, `boot` — one job per file, no monolith).
+- `screenshots/` — 4 JPEGs, 1280×720, 50,273 / 51,659 / 62,308 / 52,056 bytes.
+- `main.ts` — 11,260 bytes, the Node 22 entry program: copies `game/` and `screenshots/` and writes `dossier.json` (354,419 bytes, deterministic — two runs produce byte-identical output).
 - `vendor/makefun-game.ts` — the kit's vendor file, unmodified.
 - `LICENSE` — MIT.
 
